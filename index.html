@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STACKFALL – 블록 낙하 퍼즐</title>
+<style>
+  :root { --bg:#14161f; --panel:#1d2030; --line:#2c3048; --text:#e8e9f0; --dim:#8b8fa8; --accent:#ffb84d; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:radial-gradient(circle at 30% 20%, #1f2340, var(--bg) 70%); color:var(--text);
+         font-family:"Segoe UI", "Malgun Gothic", sans-serif; }
+  .wrap { display:flex; gap:20px; align-items:flex-start; }
+  .side { width:150px; display:flex; flex-direction:column; gap:14px; }
+  .box { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .box h3 { margin:0 0 8px; font-size:12px; letter-spacing:2px; color:var(--dim); font-weight:600; }
+  .stat { font-size:24px; font-weight:700; font-variant-numeric:tabular-nums; }
+  .board { position:relative; }
+  canvas#game { display:block; background:#0d0f17; border:2px solid var(--line); border-radius:8px; }
+  .overlay { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+             background:rgba(10,11,18,.82); border-radius:8px; text-align:center; gap:10px; }
+  .overlay.hidden { display:none; }
+  .overlay h1 { margin:0; font-size:34px; letter-spacing:4px; color:var(--accent); }
+  .overlay p { margin:0; color:var(--dim); font-size:14px; }
+  button { background:var(--accent); color:#1a1a1a; border:0; border-radius:8px; padding:10px 22px; font-size:15px;
+           font-weight:700; cursor:pointer; }
+  .keys { font-size:12px; color:var(--dim); line-height:1.8; }
+  .keys b { color:var(--text); font-weight:600; }
+  h2.title { margin:0; font-size:20px; letter-spacing:3px; color:var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="side">
+    <h2 class="title">STACKFALL</h2>
+    <div class="box"><h3>HOLD</h3><canvas id="hold" width="120" height="80"></canvas></div>
+    <div class="box keys">
+      <b>← →</b> 이동<br>
+      <b>↓</b> 소프트 드롭<br>
+      <b>Space</b> 하드 드롭<br>
+      <b>↑ / X</b> 오른쪽 회전<br>
+      <b>Z</b> 왼쪽 회전<br>
+      <b>C / Shift</b> 홀드<br>
+      <b>P / Esc</b> 일시정지
+    </div>
+  </div>
+  <div class="board">
+    <canvas id="game" width="300" height="600"></canvas>
+    <div class="overlay" id="overlay">
+      <h1 id="ovTitle">STACKFALL</h1>
+      <p id="ovText">줄을 채워서 없애세요!</p>
+      <button id="startBtn">시작하기</button>
+    </div>
+  </div>
+  <div class="side">
+    <div class="box"><h3>NEXT</h3><canvas id="next" width="120" height="260"></canvas></div>
+    <div class="box"><h3>SCORE</h3><div class="stat" id="score">0</div></div>
+    <div class="box"><h3>LINES</h3><div class="stat" id="lines">0</div></div>
+    <div class="box"><h3>LEVEL</h3><div class="stat" id="level">1</div></div>
+    <div class="box"><h3>BEST</h3><div class="stat" id="best">0</div></div>
+  </div>
+</div>
+
+<script>
+const COLS = 10, ROWS = 20, SIZE = 30;
+const cvs = document.getElementById('game'), ctx = cvs.getContext('2d');
+const holdCtx = document.getElementById('hold').getContext('2d');
+const nextCtx = document.getElementById('next').getContext('2d');
+
+// 7가지 블록 모양 (자체 색상 팔레트)
+const SHAPES = {
+  I: { c:'#5ec8e5', m:[[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]] },
+  O: { c:'#f2d15c', m:[[1,1],[1,1]] },
+  T: { c:'#b07ce8', m:[[0,1,0],[1,1,1],[0,0,0]] },
+  S: { c:'#6fd08c', m:[[0,1,1],[1,1,0],[0,0,0]] },
+  Z: { c:'#ef6f6c', m:[[1,1,0],[0,1,1],[0,0,0]] },
+  J: { c:'#5b7fe8', m:[[1,0,0],[1,1,1],[0,0,0]] },
+  L: { c:'#f39a4b', m:[[0,0,1],[1,1,1],[0,0,0]] },
+};
+const KEYS = Object.keys(SHAPES);
+
+let board, cur, holdType, holdUsed, queue, bag, score, lines, level, dropTimer, lastTime, running, paused, over, lockTimer, flash;
+let best = 0; try { best = +localStorage.getItem('stackfall-best') || 0; } catch (e) {}
+document.getElementById('best').textContent = best;
+
+function newBoard() { return Array.from({length:ROWS}, () => Array(COLS).fill(null)); }
+function rotate(m, dir) {
+  const n = m.length, r = Array.from({length:n}, () => Array(n).fill(0));
+  for (let y=0;y<n;y++) for (let x=0;x<n;x++) {
+    if (dir > 0) r[x][n-1-y] = m[y][x]; else r[n-1-x][y] = m[y][x];
+  }
+  return r;
+}
+function nextFromBag() {
+  if (!bag.length) {
+    bag = [...KEYS];
+    for (let i=bag.length-1;i>0;i--) { const j = Math.floor(Math.random()*(i+1)); [bag[i],bag[j]] = [bag[j],bag[i]]; }
+  }
+  return bag.pop();
+}
+function makePiece(t) {
+  const m = SHAPES[t].m.map(r => r.slice());
+  return { t, m, x: Math.floor((COLS - m.length)/2), y: t === 'I' ? -1 : 0 };
+}
+function collide(m, x, y) {
+  for (let r=0;r<m.length;r++) for (let c=0;c<m.length;c++) {
+    if (!m[r][c]) continue;
+    const nx = x+c, ny = y+r;
+    if (nx < 0 || nx >= COLS || ny >= ROWS) return true;
+    if (ny >= 0 && board[ny][nx]) return true;
+  }
+  return false;
+}
+function spawn() {
+  while (queue.length < 5) queue.push(nextFromBag());
+  cur = makePiece(queue.shift());
+  queue.push(nextFromBag());
+  holdUsed = false; lockTimer = 0;
+  if (collide(cur.m, cur.x, cur.y)) gameOver();
+}
+function move(dx, dy) {
+  if (!collide(cur.m, cur.x+dx, cur.y+dy)) { cur.x += dx; cur.y += dy; if (dx) lockTimer = 0; return true; }
+  return false;
+}
+function turn(dir) {
+  if (cur.t === 'O') return;
+  const m = rotate(cur.m, dir);
+  const kicks = [[0,0],[-1,0],[1,0],[0,-1],[-2,0],[2,0],[-1,-1],[1,-1]];
+  for (const [kx,ky] of kicks) {
+    if (!collide(m, cur.x+kx, cur.y+ky)) { cur.m = m; cur.x += kx; cur.y += ky; lockTimer = 0; return; }
+  }
+}
+function ghostY() { let y = cur.y; while (!collide(cur.m, cur.x, y+1)) y++; return y; }
+function hardDrop() {
+  const y = ghostY(); score += (y - cur.y) * 2; cur.y = y; lock();
+}
+function hold() {
+  if (holdUsed) return;
+  const t = cur.t;
+  if (holdType) { cur = makePiece(holdType); } else { spawn(); }
+  holdType = t; holdUsed = true;
+}
+function lock() {
+  let above = false;
+  cur.m.forEach((row, r) => row.forEach((v, c) => {
+    if (!v) return;
+    const y = cur.y + r;
+    if (y < 0) above = true; else board[y][cur.x + c] = SHAPES[cur.t].c;
+  }));
+  if (above) return gameOver();
+  const full = [];
+  for (let y=0;y<ROWS;y++) if (board[y].every(Boolean)) full.push(y);
+  if (full.length) {
+    full.forEach(y => { board.splice(y,1); board.unshift(Array(COLS).fill(null)); });
+    score += [0,100,300,500,800][full.length] * level;
+    lines += full.length;
+    level = Math.floor(lines/10) + 1;
+    flash = { rows: full, t: 150 };
+  }
+  spawn();
+  updateHUD();
+}
+function speed() { return Math.max(60, 800 * Math.pow(0.85, level-1)); }
+
+function updateHUD() {
+  document.getElementById('score').textContent = score;
+  document.getElementById('lines').textContent = lines;
+  document.getElementById('level').textContent = level;
+  if (score > best) { best = score; try { localStorage.setItem('stackfall-best', best); } catch (e) {} document.getElementById('best').textContent = best; }
+}
+
+function drawCell(g, x, y, color, s, alpha=1) {
+  g.globalAlpha = alpha;
+  g.fillStyle = color; g.fillRect(x+1, y+1, s-2, s-2);
+  g.fillStyle = 'rgba(255,255,255,.25)'; g.fillRect(x+1, y+1, s-2, 4);
+  g.fillStyle = 'rgba(0,0,0,.2)'; g.fillRect(x+1, y+s-5, s-2, 4);
+  g.globalAlpha = 1;
+}
+function drawMini(g, t, ox, oy, w, h) {
+  if (!t) return;
+  const m = SHAPES[t].m, s = 22;
+  let minX=9,maxX=-1,minY=9,maxY=-1;
+  m.forEach((r,y)=>r.forEach((v,x)=>{ if(v){minX=Math.min(minX,x);maxX=Math.max(maxX,x);minY=Math.min(minY,y);maxY=Math.max(maxY,y);} }));
+  const pw = (maxX-minX+1)*s, ph = (maxY-minY+1)*s;
+  m.forEach((r,y)=>r.forEach((v,x)=>{ if(v) drawCell(g, ox+(w-pw)/2+(x-minX)*s, oy+(h-ph)/2+(y-minY)*s, SHAPES[t].c, s, g===holdCtx&&holdUsed?0.35:1); }));
+}
+function draw() {
+  ctx.clearRect(0,0,cvs.width,cvs.height);
+  ctx.strokeStyle = '#1a1d2b'; ctx.lineWidth = 1;
+  for (let x=1;x<COLS;x++){ ctx.beginPath(); ctx.moveTo(x*SIZE+.5,0); ctx.lineTo(x*SIZE+.5,ROWS*SIZE); ctx.stroke(); }
+  for (let y=1;y<ROWS;y++){ ctx.beginPath(); ctx.moveTo(0,y*SIZE+.5); ctx.lineTo(COLS*SIZE,y*SIZE+.5); ctx.stroke(); }
+  board.forEach((row,y)=>row.forEach((c,x)=>{ if(c) drawCell(ctx, x*SIZE, y*SIZE, c, SIZE); }));
+  if (cur && !over) {
+    const gy = ghostY();
+    cur.m.forEach((r,y)=>r.forEach((v,x)=>{ if(v && gy+y>=0){
+      ctx.strokeStyle = SHAPES[cur.t].c; ctx.globalAlpha = .5; ctx.lineWidth = 2;
+      ctx.strokeRect((cur.x+x)*SIZE+3, (gy+y)*SIZE+3, SIZE-6, SIZE-6); ctx.globalAlpha = 1; }}));
+    cur.m.forEach((r,y)=>r.forEach((v,x)=>{ if(v && cur.y+y>=0) drawCell(ctx, (cur.x+x)*SIZE, (cur.y+y)*SIZE, SHAPES[cur.t].c, SIZE); }));
+  }
+  if (flash) { ctx.fillStyle = `rgba(255,255,255,${flash.t/300})`; ctx.fillRect(0,0,cvs.width,cvs.height); }
+  holdCtx.clearRect(0,0,120,80); drawMini(holdCtx, holdType, 0, 0, 120, 80);
+  nextCtx.clearRect(0,0,120,260);
+  queue.slice(0,4).forEach((t,i)=>drawMini(nextCtx, t, 0, i*65, 120, 60));
+}
+
+function loop(time=0) {
+  const dt = time - lastTime; lastTime = time;
+  if (running && !paused && !over) {
+    dropTimer += dt;
+    if (dropTimer > speed()) { dropTimer = 0; move(0,1); }
+    if (collide(cur.m, cur.x, cur.y+1)) { lockTimer += dt; if (lockTimer > 500) lock(); }
+    if (flash) { flash.t -= dt; if (flash.t <= 0) flash = null; }
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+const overlay = document.getElementById('overlay');
+function showOverlay(title, text, btn) {
+  document.getElementById('ovTitle').textContent = title;
+  document.getElementById('ovText').textContent = text;
+  document.getElementById('startBtn').textContent = btn;
+  overlay.classList.remove('hidden');
+}
+function start() {
+  board = newBoard(); bag = []; queue = []; holdType = null;
+  score = 0; lines = 0; level = 1; dropTimer = 0; flash = null;
+  over = false; paused = false; running = true;
+  spawn(); updateHUD(); overlay.classList.add('hidden');
+}
+function gameOver() {
+  over = true; running = false;
+  showOverlay('GAME OVER', `점수 ${score} · ${lines}줄`, '다시 하기');
+}
+function togglePause() {
+  if (!running || over) return;
+  paused = !paused;
+  if (paused) showOverlay('PAUSED', '잠시 멈춤', '계속하기'); else overlay.classList.add('hidden');
+}
+document.getElementById('startBtn').onclick = () => { if (paused) togglePause(); else start(); };
+
+document.addEventListener('keydown', e => {
+  if (['ArrowLeft','ArrowRight','ArrowDown','ArrowUp','Space'].includes(e.code)) e.preventDefault();
+  if (e.code === 'KeyP' || e.code === 'Escape') return togglePause();
+  if (!running || paused || over) { if (e.code === 'Enter' || e.code === 'Space') { paused ? togglePause() : start(); } return; }
+  switch (e.code) {
+    case 'ArrowLeft': move(-1,0); break;
+    case 'ArrowRight': move(1,0); break;
+    case 'ArrowDown': if (move(0,1)) { score += 1; dropTimer = 0; updateHUD(); } break;
+    case 'Space': hardDrop(); break;
+    case 'ArrowUp': case 'KeyX': turn(1); break;
+    case 'KeyZ': turn(-1); break;
+    case 'KeyC': case 'ShiftLeft': case 'ShiftRight': hold(); break;
+  }
+});
+
+board = newBoard(); bag = []; queue = []; lastTime = 0; dropTimer = 0; running = false;
+loop();
+</script>
+</body>
+</html>
